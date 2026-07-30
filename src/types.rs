@@ -115,6 +115,7 @@ pub struct StripePrice {
     pub currency: String,
     pub unit_amount: i64,
     pub recurring: StripePriceRecurring,
+    pub metadata: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

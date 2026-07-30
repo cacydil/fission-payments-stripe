@@ -384,6 +384,8 @@ struct PriceResponse {
     currency: Option<String>,
     unit_amount: Option<i64>,
     recurring: Option<PriceRecurringResponse>,
+    #[serde(default)]
+    metadata: BTreeMap<String, String>,
     #[serde(rename = "type")]
     price_type: Option<String>,
 }
@@ -523,6 +525,7 @@ fn price(response: PriceResponse) -> Result<StripePrice, StripeError> {
             interval,
             interval_count,
         },
+        metadata: response.metadata,
     })
 }
 
@@ -747,6 +750,7 @@ mod tests {
                 interval: Some("month".to_owned()),
                 interval_count: Some(1),
             }),
+            metadata: BTreeMap::from([("catalogue_revision".to_owned(), "monthly-r1".to_owned())]),
             price_type: Some("recurring".to_owned()),
         }
     }
@@ -839,6 +843,9 @@ mod tests {
                 "interval": "month",
                 "interval_count": 1
             },
+            "metadata": {
+                "catalogue_revision": "monthly-r1"
+            },
             "type": "recurring"
         })
         .to_string();
@@ -857,6 +864,10 @@ mod tests {
                     interval: StripePriceInterval::Month,
                     interval_count: 1,
                 },
+                metadata: BTreeMap::from([(
+                    "catalogue_revision".to_owned(),
+                    "monthly-r1".to_owned(),
+                )]),
             }
         );
         let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();

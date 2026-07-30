@@ -13,7 +13,8 @@ pub use error::{StripeError, StripeErrorCode};
 pub use types::{
     CheckoutMode, CheckoutSession, CreateCheckoutSession, CreatePaymentIntent, CreatePortalSession,
     CreateSetupIntent, PaymentIntent, PaymentMethodDetails, PortalSession, SetupIntent,
-    StripeSubscription, SubscriptionItem, SubscriptionState,
+    StripePrice, StripePriceInterval, StripePriceRecurring, StripeSubscription, SubscriptionItem,
+    SubscriptionState,
 };
 pub use webhook::{
     StripeEventEnvelope, StripeEventObject, StripeWebhookError, StripeWebhookVerifier,

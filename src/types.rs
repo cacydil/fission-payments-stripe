@@ -95,6 +95,30 @@ pub struct PortalSession {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum StripePriceInterval {
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StripePriceRecurring {
+    pub interval: StripePriceInterval,
+    pub interval_count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StripePrice {
+    pub id: String,
+    pub active: bool,
+    pub currency: String,
+    pub unit_amount: i64,
+    pub recurring: StripePriceRecurring,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SubscriptionState {
     Active,
     Trialing,

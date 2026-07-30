@@ -9,7 +9,8 @@ use zeroize::Zeroizing;
 use crate::{
     CheckoutMode, CheckoutSession, CreateCheckoutSession, CreatePaymentIntent, CreatePortalSession,
     CreateSetupIntent, PaymentIntent, PaymentMethodDetails, PortalSession, SetupIntent,
-    StripeError, StripeSubscription, SubscriptionItem, SubscriptionState, STRIPE_API_VERSION,
+    StripeError, StripePrice, StripePriceInterval, StripePriceRecurring, StripeSubscription,
+    SubscriptionItem, SubscriptionState, STRIPE_API_VERSION,
 };
 
 const DEFAULT_API_BASE: &str = "https://api.stripe.com/v1/";
@@ -151,6 +152,7 @@ pub trait StripeTransport: Send + Sync {
         &self,
         request: CreatePortalSession,
     ) -> Result<PortalSession, StripeError>;
+    async fn retrieve_price(&self, id: &str) -> Result<StripePrice, StripeError>;
     async fn retrieve_subscription(&self, id: &str) -> Result<StripeSubscription, StripeError>;
 }
 
@@ -301,6 +303,16 @@ impl StripeTransport for StripeClient {
         })
     }
 
+    async fn retrieve_price(&self, id: &str) -> Result<StripePrice, StripeError> {
+        validate_stripe_id(id, "price_")?;
+        let response: PriceResponse = self.retrieve(&format!("prices/{id}")).await?;
+        let price = price(response)?;
+        if price.id != id {
+            return Err(StripeError::InvalidResponse("price identifier"));
+        }
+        Ok(price)
+    }
+
     async fn retrieve_subscription(&self, id: &str) -> Result<StripeSubscription, StripeError> {
         validate_stripe_id(id, "sub_")?;
         let response: SubscriptionResponse = self.retrieve(&format!("subscriptions/{id}")).await?;
@@ -362,6 +374,24 @@ struct CheckoutSessionResponse {
 struct PortalSessionResponse {
     id: String,
     url: String,
+}
+
+#[derive(Deserialize)]
+struct PriceResponse {
+    object: Option<String>,
+    id: Option<String>,
+    active: Option<bool>,
+    currency: Option<String>,
+    unit_amount: Option<i64>,
+    recurring: Option<PriceRecurringResponse>,
+    #[serde(rename = "type")]
+    price_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PriceRecurringResponse {
+    interval: Option<String>,
+    interval_count: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -444,6 +474,67 @@ fn checkout_session(response: CheckoutSessionResponse) -> Result<CheckoutSession
         payment_intent_id: response.payment_intent.and_then(stripe_id_from_value),
         subscription_id: response.subscription.and_then(stripe_id_from_value),
     })
+}
+
+fn price(response: PriceResponse) -> Result<StripePrice, StripeError> {
+    if response.object.as_deref() != Some("price")
+        || response.price_type.as_deref() != Some("recurring")
+    {
+        return Err(StripeError::InvalidResponse("price object"));
+    }
+    let id = response
+        .id
+        .filter(|id| valid_stripe_id(id, "price_"))
+        .ok_or(StripeError::InvalidResponse("price identifier"))?;
+    let currency = response
+        .currency
+        .filter(|currency| {
+            currency.len() == 3 && currency.bytes().all(|byte| byte.is_ascii_lowercase())
+        })
+        .ok_or(StripeError::InvalidResponse("price currency"))?;
+    let unit_amount = response
+        .unit_amount
+        .filter(|amount| *amount >= 0)
+        .ok_or(StripeError::InvalidResponse("price unit amount"))?;
+    let recurring = response
+        .recurring
+        .ok_or(StripeError::InvalidResponse("price recurrence"))?;
+    let interval = match recurring.interval.as_deref() {
+        Some("day") => StripePriceInterval::Day,
+        Some("week") => StripePriceInterval::Week,
+        Some("month") => StripePriceInterval::Month,
+        Some("year") => StripePriceInterval::Year,
+        _ => return Err(StripeError::InvalidResponse("price interval")),
+    };
+    let interval_count = recurring
+        .interval_count
+        .filter(|count| valid_price_interval_count(interval, *count))
+        .ok_or(StripeError::InvalidResponse("price interval count"))?;
+    let active = response
+        .active
+        .ok_or(StripeError::InvalidResponse("price active state"))?;
+
+    Ok(StripePrice {
+        id,
+        active,
+        currency,
+        unit_amount,
+        recurring: StripePriceRecurring {
+            interval,
+            interval_count,
+        },
+    })
+}
+
+fn valid_price_interval_count(interval: StripePriceInterval, count: u32) -> bool {
+    // Stripe bounds a recurring billing period to at most three years.
+    let maximum = match interval {
+        StripePriceInterval::Day => 1_095,
+        StripePriceInterval::Week => 156,
+        StripePriceInterval::Month => 36,
+        StripePriceInterval::Year => 3,
+    };
+    (1..=maximum).contains(&count)
 }
 
 fn subscription(response: SubscriptionResponse) -> Result<StripeSubscription, StripeError> {
@@ -631,7 +722,87 @@ impl From<PaymentMethodResponse> for PaymentMethodDetails {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
     use super::*;
+
+    fn test_secret() -> String {
+        ["sk", "test", "price_retrieval_never_log"].join("_")
+    }
+
+    fn price_response(active: bool) -> PriceResponse {
+        PriceResponse {
+            object: Some("price".to_owned()),
+            id: Some("price_monthly".to_owned()),
+            active: Some(active),
+            currency: Some("usd".to_owned()),
+            unit_amount: Some(2_400),
+            recurring: Some(PriceRecurringResponse {
+                interval: Some("month".to_owned()),
+                interval_count: Some(1),
+            }),
+            price_type: Some("recurring".to_owned()),
+        }
+    }
+
+    fn client_with_response(
+        status: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (StripeClient, mpsc::Receiver<String>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_tx, request_rx) = mpsc::channel();
+        let status = status.to_owned();
+        let headers = headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect::<Vec<_>>();
+        let body = body.to_owned();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1_024];
+            loop {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            request_tx
+                .send(String::from_utf8(request).unwrap())
+                .unwrap();
+
+            let mut response_headers = String::new();
+            for (name, value) in headers {
+                response_headers.push_str(&format!("{name}: {value}\r\n"));
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{response_headers}\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            stream.flush().unwrap();
+        });
+        let config =
+            StripeClientConfig::with_api_base(test_secret(), format!("http://{address}/v1/"))
+                .unwrap();
+        (StripeClient::new(config).unwrap(), request_rx, server)
+    }
 
     #[test]
     fn configuration_debug_redacts_secret() {
@@ -654,5 +825,153 @@ mod tests {
             .map(|index| (format!("key{index}"), "value".to_owned()))
             .collect();
         assert!(push_metadata(&mut Vec::new(), "metadata", &metadata).is_err());
+    }
+
+    #[tokio::test]
+    async fn retrieves_active_recurring_price_with_versioned_get() {
+        let body = serde_json::json!({
+            "object": "price",
+            "id": "price_monthly",
+            "active": true,
+            "currency": "usd",
+            "unit_amount": 2400,
+            "recurring": {
+                "interval": "month",
+                "interval_count": 1
+            },
+            "type": "recurring"
+        })
+        .to_string();
+        let (client, requests, server) = client_with_response("200 OK", &[], &body);
+
+        let actual = client.retrieve_price("price_monthly").await.unwrap();
+
+        assert_eq!(
+            actual,
+            StripePrice {
+                id: "price_monthly".to_owned(),
+                active: true,
+                currency: "usd".to_owned(),
+                unit_amount: 2_400,
+                recurring: StripePriceRecurring {
+                    interval: StripePriceInterval::Month,
+                    interval_count: 1,
+                },
+            }
+        );
+        let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("GET /v1/prices/price_monthly HTTP/1.1\r\n"));
+        let request = request.to_ascii_lowercase();
+        assert!(request.contains("stripe-version: 2026-02-25.clover\r\n"));
+        assert!(request.contains("authorization: bearer sk_test_price_retrieval_never_log\r\n"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn inactive_price_metadata_is_valid() {
+        let actual = price(price_response(false)).unwrap();
+
+        assert!(!actual.active);
+        assert_eq!(actual.unit_amount, 2_400);
+        assert_eq!(actual.recurring.interval, StripePriceInterval::Month);
+    }
+
+    #[test]
+    fn missing_price_amount_is_invalid() {
+        let mut response = price_response(true);
+        response.unit_amount = None;
+
+        assert!(matches!(
+            price(response),
+            Err(StripeError::InvalidResponse("price unit amount"))
+        ));
+    }
+
+    #[test]
+    fn missing_price_recurrence_is_invalid() {
+        let mut response = price_response(true);
+        response.recurring = None;
+
+        assert!(matches!(
+            price(response),
+            Err(StripeError::InvalidResponse("price recurrence"))
+        ));
+    }
+
+    #[test]
+    fn malformed_price_metadata_is_invalid() {
+        let mut wrong_object = price_response(true);
+        wrong_object.object = Some("product".to_owned());
+        let mut wrong_currency = price_response(true);
+        wrong_currency.currency = Some("USD".to_owned());
+        let mut negative_amount = price_response(true);
+        negative_amount.unit_amount = Some(-1);
+        let mut unknown_interval = price_response(true);
+        unknown_interval.recurring.as_mut().unwrap().interval = Some("quarter".to_owned());
+        let mut excessive_interval = price_response(true);
+        excessive_interval
+            .recurring
+            .as_mut()
+            .unwrap()
+            .interval_count = Some(37);
+
+        for response in [
+            wrong_object,
+            wrong_currency,
+            negative_amount,
+            unknown_interval,
+            excessive_interval,
+        ] {
+            assert!(matches!(
+                price(response),
+                Err(StripeError::InvalidResponse(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_price_error_preserves_safe_diagnostics() {
+        let secret = test_secret();
+        let body = serde_json::json!({
+            "error": {
+                "code": "resource_missing",
+                "message": format!("provider detail containing {secret}")
+            }
+        })
+        .to_string();
+        let (client, _requests, server) = client_with_response(
+            "404 Not Found",
+            &[("Request-Id", "req_price_missing")],
+            &body,
+        );
+
+        let error = client.retrieve_price("price_missing").await.unwrap_err();
+
+        assert!(matches!(
+            &error,
+            StripeError::Rejected {
+                status: 404,
+                provider_code: Some(code),
+                request_id: Some(request_id),
+            } if code == "resource_missing" && request_id == "req_price_missing"
+        ));
+        let diagnostics = format!("{error:?} {error}");
+        assert!(!diagnostics.contains(&secret));
+        assert!(!diagnostics.contains("provider detail"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_price_json_has_secret_safe_diagnostics() {
+        let secret = test_secret();
+        let body = format!(r#"{{"object":"price","ignored":"{secret}""#);
+        let (client, _requests, server) = client_with_response("200 OK", &[], &body);
+
+        let error = client.retrieve_price("price_malformed").await.unwrap_err();
+
+        assert!(matches!(&error, StripeError::Transport(_)));
+        let diagnostics = format!("{error:?} {error}");
+        assert!(!diagnostics.contains(&secret));
+        server.join().unwrap();
     }
 }

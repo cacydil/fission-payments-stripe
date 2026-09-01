@@ -8,9 +8,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     CheckoutMode, CheckoutSession, CreateCheckoutSession, CreatePaymentIntent, CreatePortalSession,
-    CreateSetupIntent, PaymentIntent, PaymentMethodDetails, PortalSession, SetupIntent,
-    StripeError, StripePrice, StripePriceInterval, StripePriceRecurring, StripeSubscription,
-    SubscriptionItem, SubscriptionState, STRIPE_API_VERSION,
+    CreateRefund, CreateSetupIntent, PaymentIntent, PaymentMethodDetails, PortalSession, Refund,
+    SetupIntent, StripeError, StripePrice, StripePriceInterval, StripePriceRecurring,
+    StripeSubscription, SubscriptionItem, SubscriptionState, STRIPE_API_VERSION,
 };
 
 const DEFAULT_API_BASE: &str = "https://api.stripe.com/v1/";
@@ -138,6 +138,8 @@ pub trait StripeTransport: Send + Sync {
         request: CreatePaymentIntent,
     ) -> Result<PaymentIntent, StripeError>;
     async fn retrieve_payment_intent(&self, id: &str) -> Result<PaymentIntent, StripeError>;
+    async fn create_refund(&self, request: CreateRefund) -> Result<Refund, StripeError>;
+    async fn retrieve_refund(&self, id: &str) -> Result<Refund, StripeError>;
     async fn create_setup_intent(
         &self,
         request: CreateSetupIntent,
@@ -194,6 +196,28 @@ impl StripeTransport for StripeClient {
     async fn retrieve_payment_intent(&self, id: &str) -> Result<PaymentIntent, StripeError> {
         validate_stripe_id(id, "pi_")?;
         payment_intent(self.retrieve(&format!("payment_intents/{id}")).await?)
+    }
+
+    async fn create_refund(&self, request: CreateRefund) -> Result<Refund, StripeError> {
+        validate_stripe_id(&request.payment_intent_id, "pi_")?;
+        validate_amount(request.amount_minor, &request.currency)?;
+        let mut form = vec![
+            ("payment_intent".into(), request.payment_intent_id),
+            ("amount".into(), request.amount_minor.to_string()),
+        ];
+        push_metadata(&mut form, "metadata", &request.metadata)?;
+        refund(
+            self.send_form("refunds", &request.idempotency_key, &form)
+                .await?,
+            &request.currency,
+        )
+    }
+
+    async fn retrieve_refund(&self, id: &str) -> Result<Refund, StripeError> {
+        validate_stripe_id(id, "re_")?;
+        let response: RefundResponse = self.retrieve(&format!("refunds/{id}")).await?;
+        let currency = response.currency.clone();
+        refund(response, &currency)
     }
 
     async fn create_setup_intent(
@@ -325,6 +349,22 @@ struct PaymentIntentResponse {
     id: String,
     client_secret: Option<String>,
     status: String,
+    amount: i64,
+    currency: String,
+    #[serde(default)]
+    metadata: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct RefundResponse {
+    id: String,
+    payment_intent: serde_json::Value,
+    amount: i64,
+    currency: String,
+    status: String,
+    failure_reason: Option<String>,
+    #[serde(default)]
+    metadata: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -436,13 +476,41 @@ struct StripeErrorObject {
 }
 
 fn payment_intent(response: PaymentIntentResponse) -> Result<PaymentIntent, StripeError> {
-    if !valid_stripe_id(&response.id, "pi_") || response.status.is_empty() {
+    if !valid_stripe_id(&response.id, "pi_")
+        || response.status.is_empty()
+        || validate_amount(response.amount, &response.currency).is_err()
+    {
         return Err(StripeError::InvalidResponse("payment intent"));
     }
     Ok(PaymentIntent {
         id: response.id,
         client_secret: nonempty(response.client_secret),
         status: response.status,
+        amount_minor: response.amount,
+        currency: response.currency.to_ascii_uppercase(),
+        metadata: response.metadata,
+    })
+}
+
+fn refund(response: RefundResponse, expected_currency: &str) -> Result<Refund, StripeError> {
+    let payment_intent_id = stripe_id_from_value(response.payment_intent)
+        .ok_or(StripeError::InvalidResponse("refund payment intent"))?;
+    if !valid_stripe_id(&response.id, "re_")
+        || !valid_stripe_id(&payment_intent_id, "pi_")
+        || response.status.is_empty()
+        || response.currency.to_ascii_uppercase() != expected_currency.to_ascii_uppercase()
+        || validate_amount(response.amount, &response.currency).is_err()
+    {
+        return Err(StripeError::InvalidResponse("refund"));
+    }
+    Ok(Refund {
+        id: response.id,
+        payment_intent_id,
+        amount_minor: response.amount,
+        currency: response.currency.to_ascii_uppercase(),
+        status: response.status,
+        failure_reason: response.failure_reason,
+        metadata: response.metadata,
     })
 }
 
@@ -875,6 +943,42 @@ mod tests {
         let request = request.to_ascii_lowercase();
         assert!(request.contains("stripe-version: 2026-02-25.clover\r\n"));
         assert!(request.contains("authorization: bearer sk_test_price_retrieval_never_log\r\n"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn creates_bounded_refund_with_idempotency_and_metadata() {
+        let body = serde_json::json!({
+            "id": "re_checkout_1",
+            "payment_intent": "pi_checkout_1",
+            "amount": 1299,
+            "currency": "pln",
+            "status": "succeeded",
+            "failure_reason": null,
+            "metadata": {"refund_id": "refund-1"}
+        })
+        .to_string();
+        let (client, requests, server) = client_with_response("200 OK", &[], &body);
+
+        let refund = client
+            .create_refund(CreateRefund {
+                payment_intent_id: "pi_checkout_1".into(),
+                amount_minor: 1299,
+                currency: "PLN".into(),
+                idempotency_key: "refund-1".into(),
+                metadata: BTreeMap::from([("refund_id".into(), "refund-1".into())]),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(refund.id, "re_checkout_1");
+        assert_eq!(refund.amount_minor, 1299);
+        assert_eq!(refund.currency, "PLN");
+        let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("POST /v1/refunds HTTP/1.1\r\n"));
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("idempotency-key: refund-1\r\n"));
         server.join().unwrap();
     }
 

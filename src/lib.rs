@@ -12,9 +12,9 @@ pub use client::{StripeClient, StripeClientConfig, StripeTransport};
 pub use error::{StripeError, StripeErrorCode};
 pub use types::{
     CheckoutMode, CheckoutSession, CreateCheckoutSession, CreatePaymentIntent, CreatePortalSession,
-    CreateSetupIntent, PaymentIntent, PaymentMethodDetails, PortalSession, SetupIntent,
-    StripePrice, StripePriceInterval, StripePriceRecurring, StripeSubscription, SubscriptionItem,
-    SubscriptionState,
+    CreateRefund, CreateSetupIntent, PaymentIntent, PaymentMethodDetails, PortalSession, Refund,
+    SetupIntent, StripePrice, StripePriceInterval, StripePriceRecurring, StripeSubscription,
+    SubscriptionItem, SubscriptionState,
 };
 pub use webhook::{
     StripeEventEnvelope, StripeEventObject, StripeWebhookError, StripeWebhookVerifier,

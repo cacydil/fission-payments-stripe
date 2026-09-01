@@ -27,6 +27,29 @@ pub struct PaymentIntent {
     pub id: String,
     pub client_secret: Option<String>,
     pub status: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub metadata: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateRefund {
+    pub payment_intent_id: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub idempotency_key: String,
+    pub metadata: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refund {
+    pub id: String,
+    pub payment_intent_id: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub status: String,
+    pub failure_reason: Option<String>,
+    pub metadata: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

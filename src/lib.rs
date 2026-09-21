@@ -11,10 +11,11 @@ mod webhook;
 pub use client::{StripeClient, StripeClientConfig, StripeTransport};
 pub use error::{StripeError, StripeErrorCode};
 pub use types::{
-    CheckoutMode, CheckoutSession, CreateCheckoutSession, CreatePaymentIntent, CreatePortalSession,
-    CreateRefund, CreateSetupIntent, PaymentIntent, PaymentMethodDetails, PortalSession, Refund,
-    SetupIntent, StripePrice, StripePriceInterval, StripePriceRecurring, StripeSubscription,
-    SubscriptionItem, SubscriptionState,
+    CancelPaymentIntent, CaptureMethod, CapturePaymentIntent, ChargeRiskOutcome, CheckoutMode,
+    CheckoutSession, CreateCheckoutSession, CreatePaymentIntent, CreatePortalSession, CreateRefund,
+    CreateSetupIntent, PaymentIntent, PaymentIntentCancellationReason, PaymentMethodDetails,
+    PortalSession, Refund, SetupIntent, StripePrice, StripePriceInterval, StripePriceRecurring,
+    StripeSubscription, SubscriptionItem, SubscriptionState,
 };
 pub use webhook::{
     StripeEventEnvelope, StripeEventObject, StripeWebhookError, StripeWebhookVerifier,

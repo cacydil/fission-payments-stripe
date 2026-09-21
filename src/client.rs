@@ -7,10 +7,11 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::{
-    CheckoutMode, CheckoutSession, CreateCheckoutSession, CreatePaymentIntent, CreatePortalSession,
-    CreateRefund, CreateSetupIntent, PaymentIntent, PaymentMethodDetails, PortalSession, Refund,
-    SetupIntent, StripeError, StripePrice, StripePriceInterval, StripePriceRecurring,
-    StripeSubscription, SubscriptionItem, SubscriptionState, STRIPE_API_VERSION,
+    CancelPaymentIntent, CaptureMethod, CapturePaymentIntent, ChargeRiskOutcome, CheckoutMode,
+    CheckoutSession, CreateCheckoutSession, CreatePaymentIntent, CreatePortalSession, CreateRefund,
+    CreateSetupIntent, PaymentIntent, PaymentMethodDetails, PortalSession, Refund, SetupIntent,
+    StripeError, StripePrice, StripePriceInterval, StripePriceRecurring, StripeSubscription,
+    SubscriptionItem, SubscriptionState, STRIPE_API_VERSION,
 };
 
 const DEFAULT_API_BASE: &str = "https://api.stripe.com/v1/";
@@ -138,6 +139,20 @@ pub trait StripeTransport: Send + Sync {
         request: CreatePaymentIntent,
     ) -> Result<PaymentIntent, StripeError>;
     async fn retrieve_payment_intent(&self, id: &str) -> Result<PaymentIntent, StripeError>;
+    /// Retrieves the intent with `latest_charge` expanded so Radar's
+    /// `outcome` (risk level and outcome type) is available.
+    async fn retrieve_payment_intent_with_charge(
+        &self,
+        id: &str,
+    ) -> Result<PaymentIntent, StripeError>;
+    async fn capture_payment_intent(
+        &self,
+        request: CapturePaymentIntent,
+    ) -> Result<PaymentIntent, StripeError>;
+    async fn cancel_payment_intent(
+        &self,
+        request: CancelPaymentIntent,
+    ) -> Result<PaymentIntent, StripeError>;
     async fn create_refund(&self, request: CreateRefund) -> Result<Refund, StripeError>;
     async fn retrieve_refund(&self, id: &str) -> Result<Refund, StripeError>;
     async fn create_setup_intent(
@@ -186,6 +201,12 @@ impl StripeTransport for StripeClient {
         if request.off_session {
             form.push(("off_session".into(), "true".into()));
         }
+        if request.capture_method == CaptureMethod::Manual {
+            form.push((
+                "capture_method".into(),
+                CaptureMethod::Manual.as_str().into(),
+            ));
+        }
         push_metadata(&mut form, "metadata", &request.metadata)?;
         let response: PaymentIntentResponse = self
             .send_form("payment_intents", &request.idempotency_key, &form)
@@ -196,6 +217,66 @@ impl StripeTransport for StripeClient {
     async fn retrieve_payment_intent(&self, id: &str) -> Result<PaymentIntent, StripeError> {
         validate_stripe_id(id, "pi_")?;
         payment_intent(self.retrieve(&format!("payment_intents/{id}")).await?)
+    }
+
+    async fn retrieve_payment_intent_with_charge(
+        &self,
+        id: &str,
+    ) -> Result<PaymentIntent, StripeError> {
+        validate_stripe_id(id, "pi_")?;
+        payment_intent(
+            self.retrieve(&format!("payment_intents/{id}?expand[]=latest_charge"))
+                .await?,
+        )
+    }
+
+    async fn capture_payment_intent(
+        &self,
+        request: CapturePaymentIntent,
+    ) -> Result<PaymentIntent, StripeError> {
+        validate_stripe_id(&request.payment_intent_id, "pi_")?;
+        if request.amount_to_capture_minor <= 0 {
+            return Err(StripeError::InvalidRequest("amount to capture"));
+        }
+        let form = vec![(
+            "amount_to_capture".into(),
+            request.amount_to_capture_minor.to_string(),
+        )];
+        let response: PaymentIntentResponse = self
+            .send_form(
+                &format!("payment_intents/{}/capture", request.payment_intent_id),
+                &request.idempotency_key,
+                &form,
+            )
+            .await?;
+        let intent = payment_intent(response)?;
+        if intent.id != request.payment_intent_id {
+            return Err(StripeError::InvalidResponse("payment intent identifier"));
+        }
+        Ok(intent)
+    }
+
+    async fn cancel_payment_intent(
+        &self,
+        request: CancelPaymentIntent,
+    ) -> Result<PaymentIntent, StripeError> {
+        validate_stripe_id(&request.payment_intent_id, "pi_")?;
+        let form = vec![(
+            "cancellation_reason".into(),
+            request.reason.as_str().to_owned(),
+        )];
+        let response: PaymentIntentResponse = self
+            .send_form(
+                &format!("payment_intents/{}/cancel", request.payment_intent_id),
+                &request.idempotency_key,
+                &form,
+            )
+            .await?;
+        let intent = payment_intent(response)?;
+        if intent.id != request.payment_intent_id {
+            return Err(StripeError::InvalidResponse("payment intent identifier"));
+        }
+        Ok(intent)
     }
 
     async fn create_refund(&self, request: CreateRefund) -> Result<Refund, StripeError> {
@@ -353,6 +434,40 @@ struct PaymentIntentResponse {
     currency: String,
     #[serde(default)]
     metadata: BTreeMap<String, String>,
+    #[serde(default)]
+    capture_method: Option<String>,
+    #[serde(default)]
+    amount_capturable: Option<i64>,
+    #[serde(default)]
+    amount_received: Option<i64>,
+    /// A charge id, or the charge object when expanded.
+    #[serde(default)]
+    latest_charge: Option<serde_json::Value>,
+    #[serde(default)]
+    cancellation_reason: Option<String>,
+    #[serde(default)]
+    last_payment_error: Option<PaymentErrorResponse>,
+}
+
+#[derive(Deserialize)]
+struct PaymentErrorResponse {
+    code: Option<String>,
+    decline_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChargeResponse {
+    id: String,
+    outcome: Option<ChargeOutcomeResponse>,
+}
+
+#[derive(Deserialize)]
+struct ChargeOutcomeResponse {
+    risk_level: Option<String>,
+    risk_score: Option<i64>,
+    #[serde(rename = "type")]
+    outcome_type: Option<String>,
+    network_status: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -482,6 +597,33 @@ fn payment_intent(response: PaymentIntentResponse) -> Result<PaymentIntent, Stri
     {
         return Err(StripeError::InvalidResponse("payment intent"));
     }
+    let amount_capturable_minor = response.amount_capturable.unwrap_or(0);
+    let amount_received_minor = response.amount_received.unwrap_or(0);
+    if !(0..=response.amount).contains(&amount_capturable_minor)
+        || !(0..=response.amount).contains(&amount_received_minor)
+    {
+        return Err(StripeError::InvalidResponse("payment intent amounts"));
+    }
+    let (latest_charge_id, latest_charge_risk) = match response.latest_charge {
+        None | Some(serde_json::Value::Null) => (None, None),
+        Some(serde_json::Value::String(id)) if valid_charge_id(&id) => (Some(id), None),
+        Some(value @ serde_json::Value::Object(_)) => {
+            let charge: ChargeResponse = serde_json::from_value(value)
+                .map_err(|_| StripeError::InvalidResponse("payment intent charge"))?;
+            if !valid_charge_id(&charge.id) {
+                return Err(StripeError::InvalidResponse("payment intent charge"));
+            }
+            let risk = charge.outcome.map(|outcome| ChargeRiskOutcome {
+                charge_id: charge.id.clone(),
+                risk_level: nonempty(outcome.risk_level),
+                risk_score: outcome.risk_score,
+                outcome_type: nonempty(outcome.outcome_type),
+                network_status: nonempty(outcome.network_status),
+            });
+            (Some(charge.id), risk)
+        }
+        Some(_) => return Err(StripeError::InvalidResponse("payment intent charge")),
+    };
     Ok(PaymentIntent {
         id: response.id,
         client_secret: nonempty(response.client_secret),
@@ -489,6 +631,15 @@ fn payment_intent(response: PaymentIntentResponse) -> Result<PaymentIntent, Stri
         amount_minor: response.amount,
         currency: response.currency.to_ascii_uppercase(),
         metadata: response.metadata,
+        capture_method: nonempty(response.capture_method),
+        amount_capturable_minor,
+        amount_received_minor,
+        latest_charge_id,
+        latest_charge_risk,
+        cancellation_reason: nonempty(response.cancellation_reason),
+        last_payment_error_code: response
+            .last_payment_error
+            .and_then(|error| nonempty(error.decline_code).or(nonempty(error.code))),
     })
 }
 
@@ -714,6 +865,10 @@ fn valid_stripe_id(value: &str, prefix: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+fn valid_charge_id(value: &str) -> bool {
+    valid_stripe_id(value, "ch_") || valid_stripe_id(value, "py_")
+}
+
 fn validate_return_url(value: &str) -> Result<(), StripeError> {
     let url = Url::parse(value).map_err(|_| StripeError::InvalidRequest("return URL"))?;
     if url.scheme() == "https"
@@ -850,8 +1005,16 @@ mod tests {
                     break;
                 }
                 request.extend_from_slice(&buffer[..read]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
+                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
                 }
             }
             request_tx
@@ -1073,6 +1236,192 @@ mod tests {
         let diagnostics = format!("{error:?} {error}");
         assert!(!diagnostics.contains(&secret));
         assert!(!diagnostics.contains("provider detail"));
+        server.join().unwrap();
+    }
+
+    fn intent_body(status: &str, extra: serde_json::Value) -> String {
+        let mut body = serde_json::json!({
+            "id": "pi_hold_1",
+            "client_secret": "pi_hold_1_secret_x",
+            "status": status,
+            "amount": 1299,
+            "currency": "pln",
+            "capture_method": "manual",
+            "amount_capturable": 1299,
+            "amount_received": 0,
+            "metadata": {"checkout_id": "checkout-1"},
+            "latest_charge": "ch_hold_1",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        body.to_string()
+    }
+
+    #[tokio::test]
+    async fn creates_manual_capture_intent() {
+        let body = intent_body("requires_payment_method", serde_json::json!({}));
+        let (client, requests, server) = client_with_response("200 OK", &[], &body);
+
+        let intent = client
+            .create_payment_intent(CreatePaymentIntent {
+                amount_minor: 1299,
+                currency: "PLN".into(),
+                idempotency_key: "intent-1".into(),
+                receipt_email: None,
+                customer_id: None,
+                payment_method_id: None,
+                confirm: false,
+                off_session: false,
+                capture_method: CaptureMethod::Manual,
+                metadata: BTreeMap::from([("checkout_id".into(), "checkout-1".into())]),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(intent.capture_method.as_deref(), Some("manual"));
+        let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("POST /v1/payment_intents HTTP/1.1\r\n"));
+        assert!(request.contains("capture_method=manual"));
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("idempotency-key: intent-1\r\n"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn automatic_capture_intent_omits_capture_method() {
+        let body = intent_body("requires_payment_method", serde_json::json!({}));
+        let (client, requests, server) = client_with_response("200 OK", &[], &body);
+        client
+            .create_payment_intent(CreatePaymentIntent {
+                amount_minor: 1299,
+                currency: "PLN".into(),
+                idempotency_key: "intent-2".into(),
+                receipt_email: None,
+                customer_id: None,
+                payment_method_id: None,
+                confirm: false,
+                off_session: false,
+                capture_method: CaptureMethod::Automatic,
+                metadata: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!request.contains("capture_method"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn retrieves_intent_with_expanded_radar_outcome() {
+        let body = intent_body(
+            "requires_capture",
+            serde_json::json!({
+                "latest_charge": {
+                    "id": "ch_hold_1",
+                    "outcome": {
+                        "risk_level": "elevated",
+                        "risk_score": 67,
+                        "type": "manual_review",
+                        "network_status": "approved_by_network"
+                    }
+                }
+            }),
+        );
+        let (client, requests, server) = client_with_response("200 OK", &[], &body);
+
+        let intent = client
+            .retrieve_payment_intent_with_charge("pi_hold_1")
+            .await
+            .unwrap();
+
+        let risk = intent.latest_charge_risk.unwrap();
+        assert_eq!(risk.charge_id, "ch_hold_1");
+        assert_eq!(risk.risk_level.as_deref(), Some("elevated"));
+        assert_eq!(risk.outcome_type.as_deref(), Some("manual_review"));
+        assert_eq!(risk.risk_score, Some(67));
+        assert_eq!(intent.amount_capturable_minor, 1299);
+        let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("GET /v1/payment_intents/pi_hold_1?expand"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn captures_with_amount_and_idempotency_key() {
+        let body = intent_body(
+            "succeeded",
+            serde_json::json!({"amount_capturable": 0, "amount_received": 1299}),
+        );
+        let (client, requests, server) = client_with_response("200 OK", &[], &body);
+
+        let intent = client
+            .capture_payment_intent(CapturePaymentIntent {
+                payment_intent_id: "pi_hold_1".into(),
+                amount_to_capture_minor: 1299,
+                idempotency_key: "capture-order-1".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(intent.status, "succeeded");
+        assert_eq!(intent.amount_received_minor, 1299);
+        let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("POST /v1/payment_intents/pi_hold_1/capture HTTP/1.1\r\n"));
+        assert!(request.contains("amount_to_capture=1299"));
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("idempotency-key: capture-order-1\r\n"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancels_with_reason_and_idempotency_key() {
+        let body = intent_body(
+            "canceled",
+            serde_json::json!({"amount_capturable": 0, "cancellation_reason": "fraudulent"}),
+        );
+        let (client, requests, server) = client_with_response("200 OK", &[], &body);
+
+        let intent = client
+            .cancel_payment_intent(CancelPaymentIntent {
+                payment_intent_id: "pi_hold_1".into(),
+                reason: crate::PaymentIntentCancellationReason::Fraudulent,
+                idempotency_key: "cancel-order-1".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(intent.status, "canceled");
+        assert_eq!(intent.cancellation_reason.as_deref(), Some("fraudulent"));
+        let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("POST /v1/payment_intents/pi_hold_1/cancel HTTP/1.1\r\n"));
+        assert!(request.contains("cancellation_reason=fraudulent"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_authorization_capture_preserves_provider_code() {
+        let body = serde_json::json!({
+            "error": {"code": "payment_intent_unexpected_state", "message": "canceled"}
+        })
+        .to_string();
+        let (client, _requests, server) = client_with_response("400 Bad Request", &[], &body);
+
+        let error = client
+            .capture_payment_intent(CapturePaymentIntent {
+                payment_intent_id: "pi_hold_1".into(),
+                amount_to_capture_minor: 1299,
+                idempotency_key: "capture-order-1".into(),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            StripeError::Rejected { status: 400, provider_code: Some(ref code), .. }
+                if code == "payment_intent_unexpected_state"
+        ));
         server.join().unwrap();
     }
 

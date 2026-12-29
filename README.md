@@ -70,6 +70,12 @@ Read `subscription_for_payment` to recover the same subscription and verify
 the customer, recurring item, status, invoice and payment evidence. Handle
 renewals and cancellation through signed events and authoritative reads.
 
+Use the same `SubscriptionQuantityChange` for `preview_subscription_quantity`
+and `update_subscription_quantity`. Keep the proration timestamp and the
+previous allowance until you can verify the invoice, the paid amount and the
+effective quantity. The latter call may initiate a charge on the saved card.
+An update waiting on authentication leaves the previous quantity active.
+
 ### Tests
 
 `cargo test` exercises the API client with a loopback HTTP server and

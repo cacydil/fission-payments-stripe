@@ -99,6 +99,14 @@ impl StripeClient {
             .map_err(|_| StripeError::InvalidConfiguration("API endpoint"))
     }
 
+    fn form_request(&self, path: &str) -> Result<reqwest::RequestBuilder, StripeError> {
+        Ok(self
+            .http
+            .post(self.endpoint(path)?)
+            .bearer_auth(self.config.secret_key.as_str())
+            .header("Stripe-Version", &self.config.api_version))
+    }
+
     async fn send_form<T: for<'de> Deserialize<'de>>(
         &self,
         path: &str,
@@ -107,10 +115,7 @@ impl StripeClient {
     ) -> Result<T, StripeError> {
         validate_idempotency_key(idempotency_key)?;
         let response = self
-            .http
-            .post(self.endpoint(path)?)
-            .bearer_auth(self.config.secret_key.as_str())
-            .header("Stripe-Version", &self.config.api_version)
+            .form_request(path)?
             .header("Idempotency-Key", idempotency_key)
             .form(form)
             .send()

@@ -205,3 +205,105 @@ async fn invalid_input_fails_before_network() {
         ));
     }
 }
+
+fn change() -> SubscriptionQuantityChange<'static> {
+    SubscriptionQuantityChange {
+        customer_id: "cus_example",
+        subscription_id: "sub_example",
+        item_id: "si_target",
+        quantity: 7,
+        proration_date: 1550,
+    }
+}
+
+#[tokio::test]
+async fn quantity_preview_and_update_share_the_same_item_and_time() {
+    let (client, calls) = endpoint(json!({"object":"invoice","customer":"cus_example",
+        "livemode":false, "currency":"usd", "amount_due": 163}));
+    let preview = client
+        .preview_subscription_quantity(&change())
+        .await
+        .unwrap();
+    assert_eq!(preview.amount_due, 163);
+    let read = calls.join().unwrap();
+    assert_eq!(read.method, "POST");
+    assert_eq!(read.path, "/v1/invoices/create_preview");
+    assert!(read.key.is_none());
+    assert_eq!(read.fields["customer"], "cus_example");
+    assert_eq!(read.fields["subscription"], "sub_example");
+    assert_eq!(
+        read.fields["subscription_details[items][0][id]"],
+        "si_target"
+    );
+    assert_eq!(read.fields["subscription_details[items][0][quantity]"], "7");
+    assert_eq!(
+        read.fields["subscription_details[proration_behavior]"],
+        "always_invoice"
+    );
+    assert_eq!(read.fields["subscription_details[proration_date]"], "1550");
+
+    for pending in [true, false] {
+        let mut sub = result();
+        sub["status"] = json!("active");
+        sub["items"]["data"][0]["id"] = json!("si_target");
+        if pending {
+            sub["pending_update"] = json!({"subscription_items":[{"id":"si_target","quantity":7}]});
+        } else {
+            sub["items"]["data"][0]["quantity"] = json!(7);
+        }
+        let (client, calls) = endpoint(sub);
+        let updated = client
+            .update_subscription_quantity(&change(), "change-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.as_json()["items"]["data"][0]["quantity"],
+            if pending { 3 } else { 7 }
+        );
+        let write = calls.join().unwrap();
+        assert_eq!(write.method, "POST");
+        assert_eq!(write.path, "/v1/subscriptions/sub_example");
+        assert_eq!(write.key.as_deref(), Some("change-1"));
+        assert_eq!(
+            write.fields["items[0][id]"],
+            read.fields["subscription_details[items][0][id]"]
+        );
+        assert_eq!(
+            write.fields["items[0][quantity]"],
+            read.fields["subscription_details[items][0][quantity]"]
+        );
+        assert_eq!(
+            write.fields["proration_date"],
+            read.fields["subscription_details[proration_date]"]
+        );
+        assert_eq!(write.fields["proration_behavior"], "always_invoice");
+        assert_eq!(write.fields["payment_behavior"], "pending_if_incomplete");
+        assert_eq!(write.expansions, EXPANSIONS);
+    }
+}
+
+#[tokio::test]
+async fn quantity_changes_reject_wrong_customers_items_and_unapplied_targets() {
+    let (client, calls) = endpoint(json!({"object":"invoice","customer":"cus_other",
+        "livemode":false, "currency":"usd", "amount_due": 163}));
+    assert!(client
+        .preview_subscription_quantity(&change())
+        .await
+        .is_err());
+    calls.join().unwrap();
+    for update in [
+        Value::Null,
+        json!({"subscription_items":[{"id":"si_other","quantity":7}]}),
+        json!({"subscription_items":[{"id":"si_target","quantity":6}]}),
+    ] {
+        let mut sub = result();
+        sub["items"]["data"][0]["id"] = json!("si_target");
+        sub["pending_update"] = update;
+        let (client, calls) = endpoint(sub);
+        assert!(client
+            .update_subscription_quantity(&change(), "change-1")
+            .await
+            .is_err());
+        calls.join().unwrap();
+    }
+}

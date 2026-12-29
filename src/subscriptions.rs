@@ -249,6 +249,126 @@ impl StripeClient {
     }
 }
 
+/// Change the quantity of one existing, licensed subscription item. Reuse
+/// exactly the same change and time for the preview and the confirmed update.
+pub struct SubscriptionQuantityChange<'a> {
+    pub customer_id: &'a str,
+    pub subscription_id: &'a str,
+    pub item_id: &'a str,
+    pub quantity: u64,
+    pub proration_date: i64,
+}
+
+/// Preview totals are advisory. Verify the resulting invoice before granting
+/// additional service, even when the update request succeeds.
+#[derive(Deserialize)]
+pub struct QuantityPreview {
+    object: String,
+    pub customer: String,
+    pub livemode: bool,
+    pub currency: String,
+    pub amount_due: u64,
+}
+
+impl SubscriptionQuantityChange<'_> {
+    fn validate(&self) -> Result<(), StripeError> {
+        require_id(self.customer_id, "cus_")?;
+        require_id(self.subscription_id, "sub_")?;
+        require_id(self.item_id, "si_")?;
+        if self.quantity == 0 || self.proration_date <= 0 {
+            return Err(StripeError::InvalidRequest("subscription quantity or time"));
+        }
+        Ok(())
+    }
+
+    fn matches(&self, raw: &Value) -> bool {
+        let items = if raw["pending_update"].is_null() {
+            &raw["items"]["data"]
+        } else {
+            &raw["pending_update"]["subscription_items"]
+        };
+        items.as_array().is_some_and(|items| {
+            let mut matching = items.iter().filter(|item| item["id"] == self.item_id);
+            matching
+                .next()
+                .is_some_and(|item| item["quantity"] == self.quantity)
+                && matching.next().is_none()
+        })
+    }
+}
+
+impl StripeClient {
+    /// Request a fresh invoice preview. No subscription or invoice is created.
+    pub async fn preview_subscription_quantity(
+        &self,
+        change: &SubscriptionQuantityChange<'_>,
+    ) -> Result<QuantityPreview, StripeError> {
+        change.validate()?;
+        let form = [
+            ("customer", change.customer_id),
+            ("subscription", change.subscription_id),
+            ("subscription_details[items][0][id]", change.item_id),
+            (
+                "subscription_details[items][0][quantity]",
+                &change.quantity.to_string(),
+            ),
+            ("subscription_details[proration_behavior]", "always_invoice"),
+            (
+                "subscription_details[proration_date]",
+                &change.proration_date.to_string(),
+            ),
+        ];
+        let response = self
+            .form_request("invoices/create_preview")?
+            .form(&form)
+            .send()
+            .await
+            .map_err(StripeError::Transport)?;
+        let result: QuantityPreview = super::decode_response(response).await?;
+        if result.object != "invoice"
+            || result.customer != change.customer_id
+            || result.currency.len() != 3
+            || !result.currency.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            return Err(StripeError::InvalidResponse(
+                "subscription quantity preview",
+            ));
+        }
+        Ok(result)
+    }
+
+    /// Invoice the change immediately. A pending update still reports the old
+    /// active quantity until the payment succeeds. Check the expanded invoice
+    /// and subscription status before updating your application.
+    pub async fn update_subscription_quantity(
+        &self,
+        change: &SubscriptionQuantityChange<'_>,
+        idempotency_key: &str,
+    ) -> Result<PaymentSubscription, StripeError> {
+        change.validate()?;
+        let mut form = vec![
+            ("items[0][id]".into(), change.item_id.into()),
+            ("items[0][quantity]".into(), change.quantity.to_string()),
+            ("proration_behavior".into(), "always_invoice".into()),
+            ("proration_date".into(), change.proration_date.to_string()),
+            ("payment_behavior".into(), "pending_if_incomplete".into()),
+        ];
+        form.extend(EXPANSIONS.map(|name| ("expand[]".into(), name.into())));
+        let path = format!("subscriptions/{}", change.subscription_id);
+        let result =
+            PaymentSubscription::parse(self.send_form(&path, idempotency_key, &form).await?)?;
+        if result.subscription.id != change.subscription_id
+            || result.subscription.customer_id != change.customer_id
+            || !change.matches(result.as_json())
+        {
+            return Err(StripeError::InvalidResponse(
+                "subscription quantity binding",
+            ));
+        }
+        Ok(result)
+    }
+}
+
 #[cfg(test)]
 #[path = "subscriptions_tests.rs"]
 mod tests;

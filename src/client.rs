@@ -1097,6 +1097,8 @@ mod tests {
 pub mod elements;
 #[path = "invoices.rs"]
 pub mod invoices;
+#[path = "subscriptions.rs"]
+pub mod subscriptions;
 
 #[path = "cards.rs"]
 pub mod cards;

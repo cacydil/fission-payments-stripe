@@ -16,7 +16,9 @@ pub struct StripeWebhookVerifier {
 impl StripeWebhookVerifier {
     pub fn new(endpoint_secret: impl Into<String>) -> Result<Self, StripeWebhookError> {
         let endpoint_secret = endpoint_secret.into();
-        if !endpoint_secret.starts_with("whsec_") || endpoint_secret.len() > 512 {
+        if !endpoint_secret.starts_with("whsec_")
+            || !("whsec_".len() + 1..=512).contains(&endpoint_secret.len())
+        {
             return Err(StripeWebhookError::InvalidConfiguration);
         }
         Ok(Self {
@@ -127,12 +129,14 @@ fn parse_signature_header(header: &str) -> Result<(i64, Vec<[u8; 32]>), StripeWe
             return Err(StripeWebhookError::MalformedSignature);
         };
         match name.trim() {
-            "t" if timestamp.is_none() => {
-                timestamp = Some(
-                    value
-                        .parse()
-                        .map_err(|_| StripeWebhookError::MalformedSignature)?,
-                );
+            "t" => {
+                let t = value
+                    .parse::<i64>()
+                    .map_err(|_| StripeWebhookError::MalformedSignature)?;
+                if timestamp.is_some_and(|prior| prior != t) || t <= 0 {
+                    return Err(StripeWebhookError::MalformedSignature);
+                }
+                timestamp = Some(t);
             }
             "v1" => {
                 let decoded = decode_hex(value)?;
@@ -233,6 +237,19 @@ mod tests {
         assert_eq!(
             verifier.verify(BODY, &signature(BODY, NOW - 301), NOW),
             Err(StripeWebhookError::Stale)
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_timestamps_but_accepts_key_rotation() {
+        let verifier = StripeWebhookVerifier::new(secret()).unwrap();
+        let sig = signature(BODY, NOW);
+        assert!(verifier
+            .verify(BODY, &format!("{sig},v1={}", "00".repeat(32)), NOW)
+            .is_ok());
+        assert_eq!(
+            verifier.verify(BODY, &format!("{sig},t={}", NOW + 1), NOW),
+            Err(StripeWebhookError::MalformedSignature)
         );
     }
 

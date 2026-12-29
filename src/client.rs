@@ -85,6 +85,7 @@ pub struct StripeClient {
 impl StripeClient {
     pub fn new(config: StripeClientConfig) -> Result<Self, StripeError> {
         let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(config.timeout)
             .build()
             .map_err(StripeError::Transport)?;
@@ -498,7 +499,7 @@ fn refund(response: RefundResponse, expected_currency: &str) -> Result<Refund, S
     if !valid_stripe_id(&response.id, "re_")
         || !valid_stripe_id(&payment_intent_id, "pi_")
         || response.status.is_empty()
-        || response.currency.to_ascii_uppercase() != expected_currency.to_ascii_uppercase()
+        || !response.currency.eq_ignore_ascii_case(expected_currency)
         || validate_amount(response.amount, &response.currency).is_err()
     {
         return Err(StripeError::InvalidResponse("refund"));
@@ -752,6 +753,7 @@ fn push_metadata(
             || value.is_empty()
             || value.len() > MAX_FIELD_BYTES
             || !key.is_ascii()
+            || key.contains(['[', ']'])
         {
             return Err(StripeError::InvalidRequest("metadata"));
         }
@@ -1090,3 +1092,11 @@ mod tests {
         server.join().unwrap();
     }
 }
+
+#[path = "elements.rs"]
+pub mod elements;
+#[path = "invoices.rs"]
+pub mod invoices;
+
+#[path = "cards.rs"]
+pub mod cards;

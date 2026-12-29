@@ -8,7 +8,7 @@ mod error;
 mod types;
 mod webhook;
 
-pub use client::{StripeClient, StripeClientConfig, StripeTransport};
+pub use client::{cards::*, elements::*, invoices::*, StripeClient, StripeClientConfig, StripeTransport};
 pub use error::{StripeError, StripeErrorCode};
 pub use types::{
     CheckoutMode, CheckoutSession, CreateCheckoutSession, CreatePaymentIntent, CreatePortalSession,
@@ -23,3 +23,8 @@ pub use webhook::{
 
 /// Stripe API revision tested by this crate.
 pub const STRIPE_API_VERSION: &str = "2026-02-25.clover";
+
+#[cfg(test)]
+mod elements_tests;
+#[cfg(test)]
+mod test_http;

@@ -120,12 +120,17 @@ impl BillingCustomer {
 pub struct BillingAddress {
     pub line1: String,
     pub line2: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_text")]
     pub city: String,
     pub state: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_text")]
     pub postal_code: String,
     pub country: String,
+}
+
+// The Address Element may return null for fields unused in a country.
+fn optional_text<'de, D: serde::Deserializer<'de>>(value: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(value)?.unwrap_or_default())
 }
 
 impl BillingAddress {

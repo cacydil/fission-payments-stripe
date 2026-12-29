@@ -1,5 +1,5 @@
 //! Single-customer invoicing for the Payment Element. Creation never sweeps
-//! pending items into the draft. Finalization leaves automatic advancement off.
+//! pending items into the draft. Finalization for Elements leaves automatic advancement off.
 //! Use a separate idempotency key for each POST and store returned resource IDs.
 use super::{
     elements::{require_id, resource},
@@ -62,7 +62,7 @@ pub struct PaymentInvoice {
 }
 
 impl PaymentInvoice {
-    fn parse(raw: Value, expected: Option<&str>) -> Result<Self, StripeError> {
+    pub(super) fn parse(raw: Value, expected: Option<&str>) -> Result<Self, StripeError> {
         if raw["object"] != "invoice"
             || !raw["id"].as_str().is_some_and(|s| resource(s, "in_"))
             || !raw["customer"]
@@ -137,6 +137,14 @@ impl StripeClient {
         &self,
         request: CreateDraftInvoice,
     ) -> Result<PaymentInvoice, StripeError> {
+        self.draft_invoice(request, None).await
+    }
+
+    pub(super) async fn draft_invoice(
+        &self,
+        request: CreateDraftInvoice,
+        saved_card: Option<(&str, &str)>,
+    ) -> Result<PaymentInvoice, StripeError> {
         require_id(&request.customer_id, "cus_")?;
         validate_amount(1, &request.currency)?;
         let currency = request.currency.to_ascii_lowercase();
@@ -155,6 +163,10 @@ impl StripeClient {
                 request.automatic_tax.to_string(),
             ),
         ];
+        if let Some((id, description)) = saved_card {
+            form.push(("default_payment_method".into(), id.to_owned()));
+            form.push(("description".into(), description.to_owned()));
+        }
         push_metadata(&mut form, "metadata", &request.metadata)?;
         let invoice = PaymentInvoice::parse(
             self.send_form("invoices", &request.idempotency_key, &form)
@@ -165,6 +177,10 @@ impl StripeClient {
         if raw["customer"] != request.customer_id
             || raw["currency"] != currency
             || raw["status"] != "draft"
+            || saved_card.is_some_and(|(id, _)| {
+                raw["default_payment_method"] != id
+                    || raw["collection_method"] != "charge_automatically"
+            })
             || raw["auto_advance"] != false
             || raw["automatic_tax"]["enabled"] != request.automatic_tax
             || !request

@@ -9,8 +9,8 @@ mod types;
 mod webhook;
 
 pub use client::{
-    cards::*, elements::*, invoices::*, subscriptions::*, StripeClient, StripeClientConfig,
-    StripeTransport,
+    cards::*, collection::*, elements::*, invoices::*, subscriptions::*, StripeClient,
+    StripeClientConfig, StripeTransport,
 };
 pub use error::{StripeError, StripeErrorCode};
 pub use types::{

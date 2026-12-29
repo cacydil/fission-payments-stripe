@@ -76,6 +76,16 @@ previous allowance until you can verify the invoice, the paid amount and the
 effective quantity. The latter call may initiate a charge on the saved card.
 An update waiting on authentication leaves the previous quantity active.
 
+### Saved card collection
+
+Verify the customer's consent, ownership and current saved method before using
+`create_collection_draft`. Persist its ID. Use `invoice_details` and
+`invoice_lines` to recover an existing invoice and to check the full set of
+lines before appending a fixed `create_period_charge`. Only use
+`finalize_for_collection` when the customer has authorized automatic charging
+and you have verified the complete invoice. It enables automatic collection.
+Keep this flow separate from Element confirmation on standalone invoices.
+
 ### Tests
 
 `cargo test` exercises the API client with a loopback HTTP server and

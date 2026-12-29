@@ -1107,3 +1107,5 @@ pub mod subscriptions;
 
 #[path = "cards.rs"]
 pub mod cards;
+#[path = "collection.rs"]
+pub mod collection;

@@ -106,8 +106,41 @@ impl StripeClient {
         &self,
         customer: &str,
     ) -> Result<CustomerResponse, StripeError> {
+        self.invoice_settings(customer, false).await
+    }
+
+    /// Expand the default method for checking card type, expiry and ownership.
+    pub async fn customer_with_invoice_default(
+        &self,
+        customer: &str,
+    ) -> Result<CustomerResponse, StripeError> {
+        self.invoice_settings(customer, true).await
+    }
+
+    async fn invoice_settings(
+        &self,
+        customer: &str,
+        expand: bool,
+    ) -> Result<CustomerResponse, StripeError> {
         require_id(customer, "cus_")?;
-        let response: Value = self.retrieve(&format!("customers/{customer}")).await?;
+        let suffix = if expand {
+            "?expand%5B%5D=invoice_settings.default_payment_method"
+        } else {
+            ""
+        };
+        let response: Value = self
+            .retrieve(&format!("customers/{customer}{suffix}"))
+            .await?;
+        if expand {
+            match response["invoice_settings"].get("default_payment_method") {
+                Some(Value::Null) => (),
+                Some(method)
+                    if method["object"] == "payment_method"
+                        && method["customer"] == customer
+                        && method["id"].as_str().is_some_and(|s| resource(s, "pm_")) => {}
+                _ => return Err(StripeError::InvalidResponse("invoice default binding")),
+            }
+        }
         if response["object"] != "customer"
             || response["id"] != customer
             || !response["invoice_settings"].is_object()
